@@ -36,6 +36,13 @@ class Settings(BaseSettings):
     enable_upi: bool = False
     upload_dir: str = "uploads"
     max_upload_size_mb: int = 10
+    storage_provider: str = "local"
+    aws_region: str = ""
+    aws_default_region: str = ""
+    s3_bucket_name: str = ""
+    s3_public_prefix: str = "products"
+    s3_private_prefix: str = "private"
+    s3_presigned_url_expiry: int = 900
     @field_validator("debug", mode="before")
     @classmethod
     def tolerate_host_debug_values(cls, value):

@@ -1,4 +1,5 @@
-const BASE=import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api/v1'
+const BASE=(import.meta.env.VITE_API_BASE_URL || '/api/v1').trim().replace(/\/$/,'')
+if(import.meta.env.PROD&&/^(?:(?:https?:)?\/\/)?(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:\/|$)/i.test(BASE))throw new Error('Production API configuration cannot point to localhost')
 let accessToken:string|null=null
 let tokenVersion=0
 let refreshFlight:Promise<any|null>|null=null

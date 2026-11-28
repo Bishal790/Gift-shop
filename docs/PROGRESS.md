@@ -39,6 +39,19 @@ Updated 2026-11-29.
 - PostgreSQL migration `0004_customer_checkout_tracking` was applied successfully; the database now reports 40 tables. `0001_initial` was not modified and no records were reset, dropped, or recreated.
 - Existing-account login, real Gmail/Brevo delivery, and a live PIN-provider request were not exercised because private credentials/external provider behavior are unavailable in this test run.
 
+## AWS object storage and deployment
+
+- [x] Audited all multipart routes. Product/category/occasion/banner catalog imagery uses the admin catalog uploader; payment evidence and custom-gift reference attachments have separate customer upload paths.
+- [x] Added reusable local and S3 storage adapters. S3 uses the default boto3 credential chain (EC2 instance profile), stable object keys, private bucket operations without ACLs, configured expiry for catalog presigned redirects, and startup access validation.
+- [x] Private file reads are scoped to the owning customer or authenticated Superadmin and stream through FastAPI; object keys are validated against allowlisted prefixes and UUID WebP filenames.
+- [x] Added a safe, non-destructive utility to copy legacy local uploads to S3 without changing database records or deleting local files.
+- [x] Set production frontend API fallback to same-origin `/api/v1`; added development-only Vite proxy and build-time rejection of localhost production API settings.
+- [x] Added exact-case static asset audit and AWS/Nginx deployment guidance.
+- [x] No Alembic migration was needed; existing `file_uploads` and custom-request attachment tables are reused.
+- [x] Validation: backend suite 41 passed; frontend TypeScript check passed; static asset audit checked 29 assets; production build passed with `/api/v1` and a 768 MB Node heap; Playwright suite 10 passed.
+- [x] Verified a production build explicitly rejects a localhost API URL.
+- [ ] Live EC2 IAM role, bucket permissions/privacy settings, Nginx forwarding/cookies, and S3 object read/write still require deployment smoke checks.
+
 ## Important setup
 
 For an existing database, do not run database creation or seed scripts. Apply only pending additive migrations with `python -m alembic upgrade head`. For a fresh install, review seed scripts before use. Configure email credentials only in the ignored `backend/.env`; see `docs/AUTHENTICATION.md` and `README.md`.

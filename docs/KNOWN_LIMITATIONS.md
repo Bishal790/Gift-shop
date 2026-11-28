@@ -9,3 +9,7 @@
 - Existing orders are not backfilled with preparation estimates or delivery ETAs. These fields appear when configured for new orders or set by an administrator.
 - Responsive browser checks cover 320, 350, 375, 390, 430, 768, 1024, and 1440 px. They are not a physical-device or formal accessibility audit.
 - Production still requires correct SMTP settings, frontend/backend origins, configured serviceable delivery zones and fees, and business-approved legal/privacy/refund text.
+- The S3 adapter and access routes are covered with a mocked boto3 client. This environment has not tested the EC2 instance profile, the deployed bucket's Block Public Access/ownership controls, live upload/download, or signed redirect behavior against AWS.
+- When switching an existing installation from local storage to S3, existing local upload files must be copied with `python -m scripts.migrate_local_uploads_to_s3 --execute` before the service uses S3. The utility is non-destructive; verify media on EC2 before removing any local backup.
+- Nginx must proxy `/api/` and `/media/` to FastAPI and serve `/assets/` from the frontend build. The production service's forwarded HTTPS and secure cookie behavior still needs an EC2 smoke test.
+- IAM role attachment and bucket public-access settings are AWS-side configuration. The app validates bucket access at startup but does not change bucket policies or Block Public Access settings.

@@ -7,7 +7,8 @@
     "dev": "vite --host 127.0.0.1",
     "build": "tsc -b && vite build",
     "lint": "tsc -b --pretty",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "check:assets": "node scripts/check-assets.mjs"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.66.9",

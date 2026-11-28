@@ -2,6 +2,7 @@ import hashlib, secrets, uuid
 from datetime import datetime,timedelta,timezone
 from decimal import Decimal
 from fastapi import APIRouter,Depends,HTTPException,Response,Cookie,UploadFile,File
+from starlette.concurrency import run_in_threadpool
 from fastapi.security import HTTPBearer,HTTPAuthorizationCredentials
 from jose import JWTError,jwt
 from pydantic import BaseModel,EmailStr,Field,field_validator,model_validator
@@ -11,14 +12,32 @@ from urllib.parse import urlencode
 from sqlalchemy.orm import Session,joinedload
 from app.db import get_db
 from app.core import settings
-from app.models import User,UserSession,EmailVerificationToken,PasswordResetToken,Category,Product,ProductImage,Wishlist,Cart,CartItem,Order,OrderItem,OrderAddress,OrderStatusHistory,Payment,PaymentSubmission,PaymentVerification,InventoryReservation,BusinessSetting,ContactMessage,AuditLog,FileUpload,CustomGiftRequest,CustomGiftQuotation,DeliveryZone,Banner,Occasion,Notification,OrderNotificationEvent,DeliveryAssignment,DeliveryPersonnel,Refund
+from app.models import User,UserSession,EmailVerificationToken,PasswordResetToken,Category,Product,ProductImage,Wishlist,Cart,CartItem,Order,OrderItem,OrderAddress,OrderStatusHistory,Payment,PaymentSubmission,PaymentVerification,InventoryReservation,BusinessSetting,ContactMessage,AuditLog,FileUpload,CustomGiftRequest,CustomGiftQuotation,CustomGiftRequestImage,DeliveryZone,Banner,Occasion,Notification,OrderNotificationEvent,DeliveryAssignment,DeliveryPersonnel,Refund
 from app.security import hash_password,verify_password,digest,digest_otp,otp_digest_matches,make_access_token,new_refresh,new_otp
 from app.email_service import send_auth_otp,send_order_event_email,EmailDeliveryError
+from app.storage import get_storage, public_object_key, private_object_key, validate_private_record_key, media_url, media_response, normalize_catalog_media_url, StorageError
 import logging,re
 router=APIRouter()
 bearer=HTTPBearer(auto_error=False)
 logger=logging.getLogger(__name__)
 GENERIC_AUTH_MESSAGE="If the address is eligible, instructions will be sent."
+async def normalize_uploaded_image(file: UploadFile) -> bytes:
+ from PIL import Image,UnidentifiedImageError
+ import io
+ raw=await file.read(settings.max_upload_size_mb*1024*1024+1)
+ if len(raw)>settings.max_upload_size_mb*1024*1024:raise HTTPException(413,"Image exceeds the upload size limit")
+ try:
+  image=Image.open(io.BytesIO(raw))
+  if image.format not in {"JPEG","PNG","WEBP"}:raise HTTPException(415,"Use a JPEG, PNG, or WebP image")
+  image.load();image=image.convert("RGB")
+ except (UnidentifiedImageError,OSError):raise HTTPException(415,"The uploaded file is not a supported image")
+ output=io.BytesIO();image.save(output,"WEBP",quality=86,method=6)
+ return output.getvalue()
+
+def store_image(key: str, image: bytes) -> None:
+ try:get_storage().put(key,image,"image/webp")
+ except StorageError:raise HTTPException(503,"File storage is currently unavailable") from None
+
 def validate_password(value:str)->str:
  if len(value)<10 or not re.search(r"[A-Z]",value) or not re.search(r"[a-z]",value) or not re.search(r"\d",value) or not re.search(r"[^A-Za-z0-9]",value):
   raise ValueError("Use at least 10 characters with upper and lower case letters, a number, and a symbol.")
@@ -81,7 +100,7 @@ class Checkout(BaseModel):payment_method:str;address:dict;note:str|None=None
 class UpdateStatus(BaseModel):status:str;note:str|None=None;admin_note:str|None=None;estimated_delivery_start:datetime|None=None;estimated_delivery_end:datetime|None=None
 class UTRIn(BaseModel):utr:str=Field(min_length=6,max_length=100);evidence_file_id:uuid.UUID|None=None
 class PaymentDecision(BaseModel):approved:bool;note:str|None=None
-class CustomRequestIn(BaseModel):occasion:str=Field(min_length=2,max_length=120);budget:Decimal|None=Field(default=None,ge=0);description:str=Field(min_length=10,max_length=4000)
+class CustomRequestIn(BaseModel):occasion:str=Field(min_length=2,max_length=120);budget:Decimal|None=Field(default=None,ge=0);description:str=Field(min_length=10,max_length=4000);attachment_file_ids:list[uuid.UUID]=Field(default_factory=list,max_length=5)
 def current_user(creds:HTTPAuthorizationCredentials|None=Depends(bearer),db:Session=Depends(get_db)):
  if not creds:raise HTTPException(401,"Authentication required")
  try:
@@ -96,8 +115,7 @@ def admin(u:User=Depends(current_user)):
  return u
 def product_json(p):
  images=sorted(p.images,key=lambda item:(not getattr(item,"is_primary",False),item.sort_order))
- image=images[0].image_url if images else None
- if image and image.startswith("/media/"):image=settings.backend_url+image
+ image=normalize_catalog_media_url(images[0].image_url) if images else None
  return {"id":str(p.id),"name":p.name,"slug":p.slug,"description":p.description,"price":float(p.price),"compare_at_price":float(p.compare_at_price) if p.compare_at_price else None,"category_id":str(p.category_id) if p.category_id else None,"category":p.category.name if p.category else None,"image_url":image,"is_customizable":p.is_customizable,"is_published":p.is_published,"made_to_order":p.made_to_order,"stock_quantity":p.stock_quantity,"preparation_days":p.preparation_days}
 @router.post("/auth/register",status_code=201)
 def register(d:Register,db:Session=Depends(get_db)):
@@ -195,13 +213,13 @@ def change_password(d:ChangePassword,response:Response,u:User=Depends(current_us
 def me(u:User=Depends(current_user)):return {"id":str(u.id),"name":u.full_name,"email":u.email,"phone":u.phone,"role":u.role,"marketing_consent":u.marketing_consent}
 @router.get("/categories")
 def categories(db:Session=Depends(get_db)):
- return [{"id":str(x.id),"name":x.name,"slug":x.slug,"description":x.description,"image_url":x.image_url} for x in db.scalars(select(Category).where(Category.is_active.is_(True)).order_by(Category.sort_order,Category.name)).all()]
+ return [{"id":str(x.id),"name":x.name,"slug":x.slug,"description":x.description,"image_url":normalize_catalog_media_url(x.image_url)} for x in db.scalars(select(Category).where(Category.is_active.is_(True)).order_by(Category.sort_order,Category.name)).all()]
 @router.get("/occasions")
 def public_occasions(db:Session=Depends(get_db)):
- return [{"id":str(x.id),"name":x.name,"slug":x.slug,"image_url":x.image_url,"sort_order":x.sort_order} for x in db.scalars(select(Occasion).where(Occasion.is_active.is_(True)).order_by(Occasion.sort_order,Occasion.name)).all()]
+ return [{"id":str(x.id),"name":x.name,"slug":x.slug,"image_url":normalize_catalog_media_url(x.image_url),"sort_order":x.sort_order} for x in db.scalars(select(Occasion).where(Occasion.is_active.is_(True)).order_by(Occasion.sort_order,Occasion.name)).all()]
 @router.get("/banners/public")
 def public_banners(db:Session=Depends(get_db)):
- return [{"id":str(x.id),"title":x.title,"image_url":x.image_url,"link_url":x.link_url,"sort_order":x.sort_order} for x in db.scalars(select(Banner).where(Banner.is_active.is_(True)).order_by(Banner.sort_order)).all()]
+ return [{"id":str(x.id),"title":x.title,"image_url":normalize_catalog_media_url(x.image_url),"link_url":x.link_url,"sort_order":x.sort_order} for x in db.scalars(select(Banner).where(Banner.is_active.is_(True)).order_by(Banner.sort_order)).all()]
 @router.get("/products")
 def products(search:str|None=None,category:str|None=None,sort:str="newest",skip:int=0,limit:int=24,db:Session=Depends(get_db)):
  q=select(Product).options(joinedload(Product.category),joinedload(Product.images)).where(Product.is_published.is_(True))
@@ -295,7 +313,7 @@ def checkout(d:Checkout,u:User=Depends(current_user),db:Session=Depends(get_db))
  return {"id":str(o.id),"order_number":o.order_number,"status":o.status,"payment_status":o.payment_status,"total":float(total)}
 def customer_order_summary(o,db):
  rows=db.execute(select(OrderItem,Product).join(Product,Product.id==OrderItem.product_id).where(OrderItem.order_id==o.id)).all()
- return {"id":str(o.id),"order_number":o.order_number,"status":o.status,"payment_status":o.payment_status,"payment_method":o.payment_method,"subtotal":float(o.subtotal),"delivery_fee":float(o.delivery_fee),"discount":0,"total":float(o.total),"created_at":o.created_at.isoformat(),"estimated_delivery_start":o.estimated_delivery_start.isoformat() if o.estimated_delivery_start else None,"estimated_delivery_end":o.estimated_delivery_end.isoformat() if o.estimated_delivery_end else None,"items":[{"id":str(item.id),"name":item.product_name,"quantity":item.quantity,"unit_price":float(item.unit_price),"preparation_days":item.preparation_days,"customization":item.customization,"image_url":(db.scalar(select(ProductImage.image_url).where(ProductImage.product_id==p.id).order_by(ProductImage.is_primary.desc(),ProductImage.sort_order).limit(1)))} for item,p in rows]}
+ return {"id":str(o.id),"order_number":o.order_number,"status":o.status,"payment_status":o.payment_status,"payment_method":o.payment_method,"subtotal":float(o.subtotal),"delivery_fee":float(o.delivery_fee),"discount":0,"total":float(o.total),"created_at":o.created_at.isoformat(),"estimated_delivery_start":o.estimated_delivery_start.isoformat() if o.estimated_delivery_start else None,"estimated_delivery_end":o.estimated_delivery_end.isoformat() if o.estimated_delivery_end else None,"items":[{"id":str(item.id),"name":item.product_name,"quantity":item.quantity,"unit_price":float(item.unit_price),"preparation_days":item.preparation_days,"customization":item.customization,"image_url":normalize_catalog_media_url(db.scalar(select(ProductImage.image_url).where(ProductImage.product_id==p.id).order_by(ProductImage.is_primary.desc(),ProductImage.sort_order).limit(1)))} for item,p in rows]}
 
 @router.get("/orders")
 def orders(u:User=Depends(current_user),db:Session=Depends(get_db),search:str|None=None,status:str|None=None,page:int=1,page_size:int=10):
@@ -333,12 +351,22 @@ def contact(d:dict,db:Session=Depends(get_db)):
  return {"message":"Thanks. Your message has been received."}
 @router.post("/custom-gifts",status_code=201)
 def custom_gift(d:CustomRequestIn,u:User=Depends(current_user),db:Session=Depends(get_db)):
- request=CustomGiftRequest(user_id=u.id,occasion=d.occasion,budget=d.budget,description=d.description);db.add(request);db.commit()
+ if len(set(d.attachment_file_ids))!=len(d.attachment_file_ids):raise HTTPException(422,"Choose each attachment only once")
+ files=db.scalars(select(FileUpload).where(FileUpload.id.in_(d.attachment_file_ids),FileUpload.owner_id==u.id,FileUpload.is_private.is_(True))).all() if d.attachment_file_ids else []
+ if len(files)!=len(d.attachment_file_ids):raise HTTPException(422,"One or more attachments could not be found")
+ for item in files:
+  try:validate_private_record_key(item.storage_key,"custom-gifts")
+  except ValueError:raise HTTPException(422,"One or more attachments could not be found")
+  if db.scalar(select(CustomGiftRequestImage.id).where(CustomGiftRequestImage.file_id==item.id)):
+   raise HTTPException(409,"An attachment has already been submitted")
+ request=CustomGiftRequest(user_id=u.id,occasion=d.occasion,budget=d.budget,description=d.description);db.add(request);db.flush()
+ for item in files:db.add(CustomGiftRequestImage(request_id=request.id,file_id=item.id))
+ db.commit()
  return {"id":str(request.id),"status":request.status,"message":"Your idea has been shared with the shop."}
 @router.get("/custom-gifts")
 def my_custom_gifts(u:User=Depends(current_user),db:Session=Depends(get_db)):
  rows=db.scalars(select(CustomGiftRequest).where(CustomGiftRequest.user_id==u.id).order_by(CustomGiftRequest.created_at.desc())).all()
- return [{"id":str(x.id),"occasion":x.occasion,"budget":float(x.budget) if x.budget is not None else None,"description":x.description,"status":x.status,"created_at":x.created_at.isoformat(),"quotations":[{"id":str(q.id),"price":float(q.price),"message":q.message,"expires_at":q.expires_at.isoformat() if q.expires_at else None} for q in db.scalars(select(CustomGiftQuotation).where(CustomGiftQuotation.request_id==x.id))]} for x in rows]
+ return [{"id":str(x.id),"occasion":x.occasion,"budget":float(x.budget) if x.budget is not None else None,"description":x.description,"status":x.status,"created_at":x.created_at.isoformat(),"attachment_file_ids":[str(i.file_id) for i in db.scalars(select(CustomGiftRequestImage).where(CustomGiftRequestImage.request_id==x.id)) if i.file_id],"quotations":[{"id":str(q.id),"price":float(q.price),"message":q.message,"expires_at":q.expires_at.isoformat() if q.expires_at else None} for q in db.scalars(select(CustomGiftQuotation).where(CustomGiftQuotation.request_id==x.id))]} for x in rows]
 @router.post("/orders/{oid}/payment-submissions",status_code=201)
 def submit_utr(oid:uuid.UUID,d:UTRIn,u:User=Depends(current_user),db:Session=Depends(get_db)):
  o=db.scalar(select(Order).where(Order.id==oid,Order.user_id==u.id))
@@ -405,36 +433,49 @@ def verify_payment(payment_id:uuid.UUID,d:PaymentDecision,u:User=Depends(admin),
  return {"payment_status":p.status,"order_status":o.status}
 @router.post("/admin/files/product-image",status_code=201)
 async def upload_product_image(file:UploadFile=File(...),u:User=Depends(admin),db:Session=Depends(get_db)):
- from PIL import Image,UnidentifiedImageError
- from pathlib import Path
- import io,secrets
- raw=await file.read(settings.max_upload_size_mb*1024*1024+1)
- if len(raw)>settings.max_upload_size_mb*1024*1024:raise HTTPException(413,"Image exceeds the upload size limit")
- try:
-  image=Image.open(io.BytesIO(raw));
-  if image.format not in {"JPEG","PNG","WEBP"}:raise HTTPException(415,"Use a JPEG, PNG, or WebP image")
-  image.load();image=image.convert("RGB")
- except (UnidentifiedImageError,OSError):raise HTTPException(415,"The uploaded file is not a supported image")
- name=secrets.token_hex(16)+".webp";directory=Path(settings.upload_dir)/"products";directory.mkdir(parents=True,exist_ok=True)
- image.save(directory/name,"WEBP",quality=86,method=6)
- meta=FileUpload(owner_id=u.id,storage_key=f"products/{name}",content_type="image/webp",size_bytes=(directory/name).stat().st_size,is_private=False);db.add(meta);db.commit()
- return {"image_url":f"{settings.backend_url}/media/products/{name}","id":str(meta.id)}
+ image=await normalize_uploaded_image(file)
+ name=uuid.uuid4().hex+".webp";key=public_object_key(name);await run_in_threadpool(store_image,key,image)
+ meta=FileUpload(owner_id=u.id,storage_key=key,content_type="image/webp",size_bytes=len(image),is_private=False);db.add(meta);db.commit()
+ return {"image_url":media_url(key),"id":str(meta.id)}
+
 @router.post("/files/payment-evidence",status_code=201)
 async def upload_payment_evidence(file:UploadFile=File(...),u:User=Depends(current_user),db:Session=Depends(get_db)):
- from PIL import Image,UnidentifiedImageError
- from pathlib import Path
- import io,secrets
- raw=await file.read(settings.max_upload_size_mb*1024*1024+1)
- if len(raw)>settings.max_upload_size_mb*1024*1024:raise HTTPException(413,"Image exceeds the upload size limit")
- try:
-  image=Image.open(io.BytesIO(raw))
-  if image.format not in {"JPEG","PNG","WEBP"}:raise HTTPException(415,"Use a JPEG, PNG, or WebP image")
-  image.load();image=image.convert("RGB")
- except (UnidentifiedImageError,OSError):raise HTTPException(415,"The uploaded file is not a supported image")
- name=secrets.token_hex(16)+".webp";directory=Path(settings.upload_dir)/"private"/"payment-evidence";directory.mkdir(parents=True,exist_ok=True)
- image.save(directory/name,"WEBP",quality=86,method=6)
- meta=FileUpload(owner_id=u.id,storage_key=f"private/payment-evidence/{name}",content_type="image/webp",size_bytes=(directory/name).stat().st_size,is_private=True);db.add(meta);db.commit()
+ image=await normalize_uploaded_image(file)
+ name=uuid.uuid4().hex+".webp";key=private_object_key("payment-evidence",name);await run_in_threadpool(store_image,key,image)
+ meta=FileUpload(owner_id=u.id,storage_key=key,content_type="image/webp",size_bytes=len(image),is_private=True);db.add(meta);db.commit()
  return {"file_id":str(meta.id)}
+
+@router.post("/files/customer-attachments",status_code=201)
+async def upload_customer_attachment(file:UploadFile=File(...),u:User=Depends(current_user),db:Session=Depends(get_db)):
+ image=await normalize_uploaded_image(file)
+ name=uuid.uuid4().hex+".webp";key=private_object_key("customer-attachments",name);await run_in_threadpool(store_image,key,image)
+ meta=FileUpload(owner_id=u.id,storage_key=key,content_type="image/webp",size_bytes=len(image),is_private=True);db.add(meta);db.commit()
+ return {"file_id":str(meta.id)}
+
+@router.post("/files/custom-gifts/attachments",status_code=201)
+async def upload_custom_gift_attachment(file:UploadFile=File(...),u:User=Depends(current_user),db:Session=Depends(get_db)):
+ image=await normalize_uploaded_image(file)
+ name=uuid.uuid4().hex+".webp";key=private_object_key("custom-gifts",name);await run_in_threadpool(store_image,key,image)
+ meta=FileUpload(owner_id=u.id,storage_key=key,content_type="image/webp",size_bytes=len(image),is_private=True);db.add(meta);db.commit()
+ return {"file_id":str(meta.id)}
+
+@router.get("/files/customer-attachments/{file_id}",include_in_schema=False)
+def read_customer_attachment(file_id:uuid.UUID,u:User=Depends(current_user),db:Session=Depends(get_db)):
+ record=db.scalar(select(FileUpload).where(FileUpload.id==file_id,FileUpload.owner_id==u.id,FileUpload.is_private.is_(True)))
+ if not record:raise HTTPException(404,"Attachment not found")
+ try:key=validate_private_record_key(record.storage_key,"customer-attachments")
+ except ValueError:raise HTTPException(404,"Attachment not found")
+ try:return media_response(key,record.content_type,"customer-attachment.webp",redirect_s3=False)
+ except (ValueError,FileNotFoundError,StorageError):raise HTTPException(404,"Attachment not found")
+
+@router.get("/files/custom-gifts/attachments/{file_id}",include_in_schema=False)
+def read_custom_gift_attachment(file_id:uuid.UUID,u:User=Depends(current_user),db:Session=Depends(get_db)):
+ record=db.scalar(select(FileUpload).where(FileUpload.id==file_id,FileUpload.owner_id==u.id,FileUpload.is_private.is_(True)))
+ if not record:raise HTTPException(404,"Attachment not found")
+ try:key=validate_private_record_key(record.storage_key,"custom-gifts")
+ except ValueError:raise HTTPException(404,"Attachment not found")
+ try:return media_response(key,record.content_type,"custom-gift-reference.webp",redirect_s3=False)
+ except (ValueError,FileNotFoundError,StorageError):raise HTTPException(404,"Attachment not found")
 TRANSITIONS={"PLACED":{"CONFIRMED","CANCELLED","REJECTED"},"AWAITING_PAYMENT":{"PAYMENT_VERIFICATION_PENDING","CANCELLED"},"PAYMENT_VERIFICATION_PENDING":{"CONFIRMED","CANCELLED","REJECTED"},"CONFIRMED":{"PREPARING","CANCELLED"},"PREPARING":{"READY","CANCELLED"},"READY":{"OUT_FOR_DELIVERY","CANCELLED"},"OUT_FOR_DELIVERY":{"DELIVERED","DELIVERY_FAILED"},"DELIVERY_FAILED":{"OUT_FOR_DELIVERY","RETURNED","CANCELLED"},"DELIVERED":{"RETURNED","REFUNDED"},"CANCELLED":{"REFUNDED"},"REJECTED":{"REFUNDED"},"RETURNED":{"REFUNDED"}}
 @router.patch("/admin/orders/{oid}/status")
 def update_order(oid:uuid.UUID,d:UpdateStatus,u:User=Depends(admin),db:Session=Depends(get_db)):

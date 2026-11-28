@@ -32,12 +32,18 @@ The customer storefront and admin workspace use existing PostgreSQL records. Do 
 
 PIN lookup calls `api.postalpincode.in` from the backend, caches results for 12 hours, and returns all matching post offices. Only the six-digit PIN is sent to that service. Lookup failures leave the structured address form available for manual entry. Delivery serviceability is checked separately against configured GiftStudio zones.
 
+## Media storage and AWS deployment
+
+Local development uses filesystem storage. On EC2, set `STORAGE_PROVIDER=s3`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `S3_BUCKET_NAME`, `S3_PUBLIC_PREFIX`, `S3_PRIVATE_PREFIX`, and `S3_PRESIGNED_URL_EXPIRY` in the backend environment. The backend uses the attached EC2 IAM role; do not configure AWS access keys. S3 mode validates the configured bucket at startup and fails closed if it cannot access it. Catalog images use the `products/` namespace; payment evidence and custom-gift/customer attachments use separate private namespaces. No public ACL is applied. See [AWS deployment](docs/DEPLOYMENT.md) for the IAM policy, private bucket settings, Nginx routes, limited-memory build steps, and safe local upload copy procedure.
+
+For a same-origin production build, set `VITE_API_BASE_URL=/api/v1`. Nginx must proxy both `/api/` and `/media/` to FastAPI and serve `/assets/` from the frontend build. Vite's local development proxy keeps API calls working without embedding a localhost API default in the production bundle.
+
 ## Authentication email
 
 Development may use `EMAIL_PROVIDER=console` while `APP_ENV=development`. For Gmail or Brevo SMTP, set `EMAIL_PROVIDER=smtp` and configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_USE_TLS`, `SMTP_USE_SSL`, and `EMAIL_FROM_ADDRESS` in `backend/.env`. Gmail uses an App Password; Brevo uses its SMTP key and SMTP login. Never commit these values. Full setup and test steps are in [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md).
 
 ## Validation
 
-From `backend`, run `..\.venv\Scripts\python.exe -m pytest -p no:cacheprovider`. From `frontend`, run `npm run lint`, `npm run build`, and `npm run test:e2e`. Playwright browser tests require Chromium; install it with `npx playwright install chromium` if it is not present. No standalone ESLint script is configured; `npm run lint` runs TypeScript project checks.
+From `backend`, run `..\.venv\Scripts\python.exe -m pytest -p no:cacheprovider`. From `frontend`, run `npm run lint`, `npm run check:assets`, `npm run build`, and `npm run test:e2e`. Playwright browser tests require Chromium; install it with `npx playwright install chromium` if it is not present. No standalone ESLint script is configured; `npm run lint` runs TypeScript project checks.
 
 After updating code, restart the backend from `backend` with `..\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000` and the frontend from `frontend` with `npm run dev`. Migrations are applied explicitly with `..\.venv\Scripts\python.exe -m alembic upgrade head`; the app does not run migrations at startup.

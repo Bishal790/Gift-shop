@@ -5,21 +5,20 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session, joinedload
-from pathlib import Path
 
 from app.api import admin, current_user
 from app.db import get_db
 from app.core import settings
+from app.storage import validate_private_record_key, media_response, normalize_catalog_media_url, StorageError
 from app.models import (
     AuditLog, Banner, BusinessSetting, Cart, CartItem, Category, CustomGiftQuotation,
     CustomGiftRequest, CustomerActivity, DeliveryAssignment, DeliveryPersonnel,
     DeliveryZone, Occasion, Order, OrderAddress, OrderItem, OrderItemCustomization,
     OrderStatusHistory, Payment, PaymentSubmission, PaymentVerification, Product,
-    ProductCustomizationOption, ProductImage, ProductOccasion, User, Wishlist, FileUpload, Notification,
+    ProductCustomizationOption, ProductImage, ProductOccasion, User, Wishlist, FileUpload, Notification, CustomGiftRequestImage,
 )
 
 router = APIRouter(prefix="/admin", tags=["admin workspace"], dependencies=[Depends(admin)])
@@ -31,7 +30,7 @@ def audit(db: Session, actor: User, action: str, entity: str, ident: object):
 
 def evidence_href(value: str | None):
     if value and value.startswith("private-file:"):
-        return f"{settings.backend_url}{settings.api_prefix}/admin/payment-evidence/{value.split(':', 1)[1]}"
+        return f"{settings.api_prefix}/admin/payment-evidence/{value.split(':', 1)[1]}"
     return None
 
 
@@ -49,8 +48,8 @@ def product_dict(p: Product):
         "category_id": str(p.category_id) if p.category_id else None,
         "category": p.category.name if p.category else None,
         "occasion_ids": [str(x) for x in getattr(p, "_occasion_ids", [])],
-        "images": [{"id": str(i.id), "image_url": i.image_url, "alt_text": i.alt_text, "sort_order": i.sort_order, "is_primary": i.is_primary} for i in images],
-        "image_url": images[0].image_url if images else None,
+        "images": [{"id": str(i.id), "image_url": normalize_catalog_media_url(i.image_url), "alt_text": i.alt_text, "sort_order": i.sort_order, "is_primary": i.is_primary} for i in images],
+        "image_url": normalize_catalog_media_url(images[0].image_url) if images else None,
         "customization_options": [{"id": str(o.id), "label": o.label, "option_type": o.option_type, "required": o.required, "price_adjustment": float(o.price_adjustment)} for o in getattr(p, "_options", [])],
         "stock_quantity": p.stock_quantity, "made_to_order": p.made_to_order,
         "preparation_days": p.preparation_days, "is_customizable": p.is_customizable,
@@ -319,7 +318,7 @@ def archive_product(product_id: uuid.UUID, actor: User = Depends(current_user), 
 @router.get("/categories")
 def categories(db: Session = Depends(get_db)):
     rows = db.scalars(select(Category).order_by(Category.sort_order, Category.name)).all()
-    return [{"id": str(x.id), "name": x.name, "slug": x.slug, "description": x.description, "image_url": x.image_url, "is_active": x.is_active, "sort_order": x.sort_order, "product_count": db.scalar(select(func.count(Product.id)).where(Product.category_id == x.id)) or 0} for x in rows]
+    return [{"id": str(x.id), "name": x.name, "slug": x.slug, "description": x.description, "image_url": normalize_catalog_media_url(x.image_url), "is_active": x.is_active, "sort_order": x.sort_order, "product_count": db.scalar(select(func.count(Product.id)).where(Product.category_id == x.id)) or 0} for x in rows]
 
 
 @router.post("/categories", status_code=201)
@@ -352,7 +351,7 @@ def archive_category(category_id: uuid.UUID, actor: User = Depends(current_user)
 
 @router.get("/occasions")
 def occasions(db: Session = Depends(get_db)):
-    return [{"id": str(x.id), "name": x.name, "slug": x.slug, "image_url": x.image_url, "is_active": x.is_active, "sort_order": x.sort_order, "product_count": db.scalar(select(func.count(ProductOccasion.product_id)).where(ProductOccasion.occasion_id == x.id)) or 0} for x in db.scalars(select(Occasion).order_by(Occasion.sort_order, Occasion.name)).all()]
+    return [{"id": str(x.id), "name": x.name, "slug": x.slug, "image_url": normalize_catalog_media_url(x.image_url), "is_active": x.is_active, "sort_order": x.sort_order, "product_count": db.scalar(select(func.count(ProductOccasion.product_id)).where(ProductOccasion.occasion_id == x.id)) or 0} for x in db.scalars(select(Occasion).order_by(Occasion.sort_order, Occasion.name)).all()]
 
 
 @router.post("/occasions", status_code=201)
@@ -447,12 +446,14 @@ def set_cod_collection(payment_id: uuid.UUID, collected: bool, actor: User = Dep
 @router.get("/payment-evidence/{file_id}")
 def read_payment_evidence(file_id: uuid.UUID, db: Session = Depends(get_db)):
     record=db.get(FileUpload,file_id)
-    if not record or not record.is_private or not record.storage_key.startswith("private/payment-evidence/"):
+    if not record or not record.is_private:
         raise HTTPException(404,"Payment evidence not found")
-    root=(Path(settings.upload_dir)/"private"/"payment-evidence").resolve()
-    path=(Path(settings.upload_dir)/record.storage_key).resolve()
-    if root not in path.parents or not path.is_file():raise HTTPException(404,"Payment evidence not found")
-    return FileResponse(path,media_type=record.content_type,filename="payment-evidence.webp")
+    if not db.scalar(select(PaymentSubmission.id).where(PaymentSubmission.evidence_url==f"private-file:{file_id}")):
+        raise HTTPException(404,"Payment evidence not found")
+    try:key=validate_private_record_key(record.storage_key,"payment-evidence")
+    except ValueError:raise HTTPException(404,"Payment evidence not found")
+    try:return media_response(key,record.content_type,"payment-evidence.webp",redirect_s3=False)
+    except (ValueError,FileNotFoundError,StorageError):raise HTTPException(404,"Payment evidence not found")
 
 
 @router.post("/orders/{order_id}/assign")
@@ -519,7 +520,19 @@ def custom_requests(status: str | None = None, db: Session = Depends(get_db)):
     query = select(CustomGiftRequest).order_by(CustomGiftRequest.created_at.desc())
     if status: query = query.where(CustomGiftRequest.status == status)
     rows = db.scalars(query).all()
-    return [{"id": str(r.id), "user_id": str(r.user_id), "occasion": r.occasion, "budget": float(r.budget) if r.budget is not None else None, "description": r.description, "status": r.status, "created_at": r.created_at.isoformat(), "customer": (lambda u: {"name": u.full_name, "email": u.email, "phone": u.phone})(db.get(User, r.user_id)), "quotations": [{"id": str(q.id), "price": float(q.price), "message": q.message, "expires_at": q.expires_at.isoformat() if q.expires_at else None} for q in db.scalars(select(CustomGiftQuotation).where(CustomGiftQuotation.request_id == r.id)).all()]} for r in rows]
+    return [{"id": str(r.id), "user_id": str(r.user_id), "occasion": r.occasion, "budget": float(r.budget) if r.budget is not None else None, "description": r.description, "status": r.status, "created_at": r.created_at.isoformat(), "customer": (lambda u: {"name": u.full_name, "email": u.email, "phone": u.phone})(db.get(User, r.user_id)), "attachments": [str(row.file_id) for row in db.scalars(select(CustomGiftRequestImage).where(CustomGiftRequestImage.request_id==r.id)).all() if row.file_id], "quotations": [{"id": str(q.id), "price": float(q.price), "message": q.message, "expires_at": q.expires_at.isoformat() if q.expires_at else None} for q in db.scalars(select(CustomGiftQuotation).where(CustomGiftQuotation.request_id == r.id)).all()]} for r in rows]
+
+
+@router.get("/custom-request-files/{file_id}",include_in_schema=False)
+def read_custom_request_file(file_id: uuid.UUID, db: Session = Depends(get_db)):
+    record=db.get(FileUpload,file_id)
+    linked=db.scalar(select(CustomGiftRequestImage.id).where(CustomGiftRequestImage.file_id==file_id))
+    if not record or not linked or not record.is_private:
+        raise HTTPException(404,"Customer attachment not found")
+    try:key=validate_private_record_key(record.storage_key,"custom-gifts")
+    except ValueError:raise HTTPException(404,"Customer attachment not found")
+    try:return media_response(key,record.content_type,"customer-attachment.webp",redirect_s3=False)
+    except (ValueError,FileNotFoundError,StorageError):raise HTTPException(404,"Customer attachment not found")
 
 
 @router.patch("/custom-requests/{request_id}")
@@ -573,7 +586,7 @@ def create_delivery_zone(data: ZoneIn, actor: User = Depends(current_user), db: 
 
 @router.get("/banners")
 def banners(db: Session = Depends(get_db)):
-    return [{"id": str(x.id), "title": x.title, "image_url": x.image_url, "link_url": x.link_url, "is_active": x.is_active, "sort_order": x.sort_order} for x in db.scalars(select(Banner).order_by(Banner.sort_order, Banner.title)).all()]
+    return [{"id": str(x.id), "title": x.title, "image_url": normalize_catalog_media_url(x.image_url), "link_url": x.link_url, "is_active": x.is_active, "sort_order": x.sort_order} for x in db.scalars(select(Banner).order_by(Banner.sort_order, Banner.title)).all()]
 
 
 @router.post("/banners", status_code=201)
